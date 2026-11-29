@@ -1,0 +1,27 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Installer & distribution binaries
+/dist/
+
+# Local publish & sensitive configs (NEVER commit)
+.easy-publish.json
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+servers.json
+
+# Portable runtime config & logs
+pclink.config.json
+pclink.log
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
