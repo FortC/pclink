@@ -415,6 +415,26 @@ impl Drop for HighResSleeper {
     }
 }
 
+/// Returns the primary monitor resolution in physical pixels (fallback 1920x1080).
+#[cfg(windows)]
+pub fn primary_screen_size() -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN);
+        let h = GetSystemMetrics(SM_CYSCREEN);
+        if w > 0 && h > 0 {
+            (w, h)
+        } else {
+            (1920, 1080)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn primary_screen_size() -> (i32, i32) {
+    (1920, 1080)
+}
+
 /// Opens a URL or mailto link using the default Windows shell handler.
 #[cfg(windows)]
 pub fn open_external_url(url: &str) {

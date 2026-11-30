@@ -2,6 +2,12 @@
 
 本文件记录 PCLink 各版本的功能迭代与稳定性改进，遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [1.6.2] - 2026-11-30
+
+### Fixed
+- **彻底修复开机自启动黑屏窗口问题**：规避 `eframe 0.29` 首帧后无条件强制 `window.set_visible(true)` 导致 `--minimized` 静默启动弹出 920×640 纯黑窗口的问题；静默启动时组合屏外不可激活定位与首帧显式 `ViewportCommand::Visible(false)`（从托盘打开时自动居中主屏），并补充窗口获得焦点自动恢复绘制的兜底逻辑及深石墨清屏底色（`clear_color`），确保绝不出现纯黑未绘制窗口。
+- **修复开机早期托盘图标偶发丢失问题**：在 [tray.rs](src/tray.rs) 增加 `Shell_NotifyIconW(NIM_ADD)` 启动重试与 Windows `TaskbarCreated` 消息监听，即使开机阶段 `explorer.exe` 尚未就绪或重启也能自动恢复右下角托盘图标。
+
 ## [1.6.1] - 2026-11-30
 
 ### Added

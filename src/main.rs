@@ -157,12 +157,19 @@ fn main() -> eframe::Result<()> {
         height: 32,
     });
 
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("PCLink")
         .with_inner_size([920.0, 640.0])
         .with_min_inner_size([780.0, 540.0])
         .with_icon(icon_data)
         .with_visible(!start_minimized);
+    if start_minimized {
+        // Place off-screen and inactive so eframe 0.29's unconditional Frame-1 `set_visible(true)`
+        // never flashes on desktop or steals focus before our Frame-1 `Visible(false)` hides it.
+        viewport = viewport
+            .with_position([-32000.0, -32000.0])
+            .with_active(false);
+    }
 
     let options = eframe::NativeOptions {
         viewport,

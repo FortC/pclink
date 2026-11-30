@@ -76,6 +76,16 @@ pub struct PcLinkUi {
         Receiver<(u16, crate::config::HotkeyModifiers)>,
     )>,
     hidden_to_tray: bool,
+    /// True when launched with `--minimized` at off-screen coordinates; restored to primary
+    /// monitor center the first time the user opens the window from the tray.
+    started_offscreen: bool,
+    /// Workaround for eframe 0.29 unconditionally calling `window.set_visible(true)` on Frame 1:
+    /// explicitly enforce `ViewportCommand::Visible(false)` immediately after Frame 1 when
+    /// started with `--minimized` / `start_minimized` so no blank black window ever appears!
+    initial_hide_frames_left: u8,
+    /// Extra rapid repaints right after first visible frame so heavy Windows logon DWM/GL init
+    /// can never stall on an unpresented initial frame.
+    startup_paint_frames: u8,
 }
 
 impl PcLinkUi {
@@ -118,6 +128,20 @@ impl PcLinkUi {
             last_ip_refresh: Instant::now(),
             recording: None,
             hidden_to_tray: hidden_init,
+            started_offscreen: hidden_init,
+            initial_hide_frames_left: if hidden_init { 2 } else { 0 },
+            startup_paint_frames: 3,
+        }
+    }
+
+    fn restore_from_offscreen_if_needed(&mut self, ctx: &egui::Context) {
+        if self.started_offscreen {
+            self.started_offscreen = false;
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let (sw, sh) = sysutil::primary_screen_size();
+            let x = ((sw as f32 / ppp - 920.0) * 0.5).max(40.0);
+            let y = ((sh as f32 / ppp - 640.0) * 0.5).max(40.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(x, y)));
         }
     }
 
@@ -125,11 +149,15 @@ impl PcLinkUi {
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
                 TrayCommand::ShowWindow => {
+                    self.initial_hide_frames_left = 0;
                     self.hidden_to_tray = false;
+                    self.startup_paint_frames = 3;
                     self.state.ui_visible.store(true, Ordering::Release);
+                    self.restore_from_offscreen_if_needed(ctx);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -160,6 +188,15 @@ impl PcLinkUi {
 }
 
 impl eframe::App for PcLinkUi {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [
+            BG_CANVAS.r() as f32 / 255.0,
+            BG_CANVAS.g() as f32 / 255.0,
+            BG_CANVAS.b() as f32 / 255.0,
+            1.0,
+        ]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_tray_commands(ctx);
         self.poll_hotkey_recording();
@@ -170,6 +207,7 @@ impl eframe::App for PcLinkUi {
             if close_to_tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.initial_hide_frames_left = 0;
                 self.hidden_to_tray = true;
                 self.state.ui_visible.store(false, Ordering::Release);
                 sysutil::trim_working_set();
@@ -181,7 +219,31 @@ impl eframe::App for PcLinkUi {
         }
 
         if self.hidden_to_tray {
-            return;
+            if self.initial_hide_frames_left > 0 {
+                // `ViewportCommand::Visible(false)` runs in `handle_viewport_output` right AFTER
+                // eframe 0.29's unconditional Frame-1 `window.set_visible(true)`, guaranteeing
+                // silent startup to the system tray with zero lingering black window!
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.initial_hide_frames_left -= 1;
+                if self.initial_hide_frames_left > 0 {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                } else {
+                    sysutil::trim_working_set();
+                }
+                return;
+            }
+
+            // Failsafe: if Windows somehow focused/restored our viewport while `hidden_to_tray`
+            // was still true, NEVER leave the user staring at an unpainted blank window!
+            let viewport_focused = ctx.input(|i| i.viewport().focused == Some(true));
+            if viewport_focused {
+                self.hidden_to_tray = false;
+                self.startup_paint_frames = 2;
+                self.state.ui_visible.store(true, Ordering::Release);
+                self.restore_from_offscreen_if_needed(ctx);
+            } else {
+                return;
+            }
         }
 
         if self.last_ip_refresh.elapsed() > Duration::from_secs(10) {
@@ -190,7 +252,12 @@ impl eframe::App for PcLinkUi {
             self.last_ip_refresh = Instant::now();
         }
 
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if self.startup_paint_frames > 0 {
+            self.startup_paint_frames -= 1;
+            ctx.request_repaint_after(Duration::from_millis(80));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
         // 1. Minimalist Bottom Status Bar
         egui::TopBottomPanel::bottom("pclink_statusbar")

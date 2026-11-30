@@ -36,10 +36,10 @@ use windows::{
     Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
-        PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO,
-        MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
-        WM_CLOSE, WM_COMMAND, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-        WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        TrackPopupMenu, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_ENDSESSION,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
     },
 };
 
@@ -66,6 +66,8 @@ const IDM_EXIT: usize = 1007;
 struct TrayCtx {
     state: Arc<AppState>,
     cmd_tx: Sender<TrayCommand>,
+    taskbar_created_msg: u32,
+    nid: NOTIFYICONDATAW,
 }
 
 #[cfg(windows)]
@@ -97,12 +99,11 @@ pub fn start_system_tray(state: Arc<AppState>, cmd_tx: Sender<TrayCommand>) {
             .name("pclink-tray".into())
             .spawn(move || unsafe {
                 TRAY_SHUTDOWN_DONE.store(false, Ordering::Release);
-                TRAY_CTX.with(|slot| {
-                    *slot.borrow_mut() = Some(TrayCtx { state, cmd_tx });
-                });
 
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
                 let class_name: Vec<u16> = "PCLinkTrayHostWin\0".encode_utf16().collect();
+                let taskbar_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+                let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr()));
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(tray_wnd_proc),
                     hInstance: hinstance.into(),
@@ -144,7 +145,26 @@ pub fn start_system_tray(state: Arc<AppState>, cmd_tx: Sender<TrayCommand>) {
                 for (i, ch) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
                     nid.szTip[i] = *ch;
                 }
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+                TRAY_CTX.with(|slot| {
+                    *slot.borrow_mut() = Some(TrayCtx {
+                        state,
+                        cmd_tx,
+                        taskbar_created_msg,
+                        nid,
+                    });
+                });
+
+                // At early Windows logon, explorer.exe may not have initialized the notification
+                // area yet; retry briefly so the tray icon is guaranteed to register.
+                for attempt in 0..20 {
+                    if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                        break;
+                    }
+                    if attempt < 19 {
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                }
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -290,6 +310,19 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     if msg == WM_TRAY_EXIT {
         PostQuitMessage(0);
+        return LRESULT(0);
+    }
+    // Automatically restore the system tray icon if explorer.exe finishes starting late or restarts
+    let mut handled_taskbar = false;
+    TRAY_CTX.with(|slot| {
+        if let Some(ctx) = slot.borrow().as_ref() {
+            if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+                let _ = Shell_NotifyIconW(NIM_ADD, &ctx.nid);
+                handled_taskbar = true;
+            }
+        }
+    });
+    if handled_taskbar {
         return LRESULT(0);
     }
     if msg == WM_CLOSE {
