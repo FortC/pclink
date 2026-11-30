@@ -12,6 +12,7 @@ mod sysutil;
 mod transfer;
 mod tray;
 mod ui;
+mod updater;
 
 use crate::config::AppConfig;
 use crate::network::NetworkEngine;
@@ -22,6 +23,11 @@ use eframe::egui;
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    // Handle staged self-updater mode BEFORE single-instance locking or starting any hooks/UI.
+    if let Some(exit_code) = updater::maybe_handle_cli_update_mode() {
+        std::process::exit(exit_code);
+    }
+
     // Global failsafe panic hook: if ANY thread ever panics, immediately unhook mouse/keyboard,
     // restore local cursor, and remove tray icon so user's PC mouse is NEVER left stuck!
     let default_hook = std::panic::take_hook();
@@ -121,6 +127,9 @@ fn main() -> eframe::Result<()> {
     // Start on-demand low-latency game/desktop streaming engine (TCP 45682)
     let stream_engine = stream::StreamEngine::start(Arc::clone(&state));
 
+    // Start background gray-rollout incremental updater (read-only HTTPS)
+    let update_engine = updater::UpdateEngine::start(Arc::clone(&state));
+
     // Start native Win32 system tray
     let (tray_tx, tray_rx) = bounded::<TrayCommand>(8);
     tray::start_system_tray(Arc::clone(&state), tray_tx);
@@ -164,6 +173,7 @@ fn main() -> eframe::Result<()> {
     let net_ui = Arc::clone(&net_engine);
     let transfer_ui = Arc::clone(&transfer_engine);
     let stream_ui = Arc::clone(&stream_engine);
+    let updater_ui = Arc::clone(&update_engine);
 
     let res = eframe::run_native(
         "PCLink",
@@ -175,6 +185,7 @@ fn main() -> eframe::Result<()> {
                 net_ui,
                 transfer_ui,
                 stream_ui,
+                updater_ui,
                 tray_rx,
             )))
         }),

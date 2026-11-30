@@ -8,6 +8,7 @@ use crate::stream::StreamEngine;
 use crate::sysutil;
 use crate::transfer::{self, BulkJob, TransferEngine};
 use crate::tray::TrayCommand;
+use crate::updater::{UpdateEngine, UpdateStatus, UPDATE_APP_NAME, UPDATE_PLATFORM, UPDATE_SERVER_BASE_URL};
 use crossbeam_channel::Receiver;
 use eframe::egui::{
     self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, RichText,
@@ -61,6 +62,7 @@ pub struct PcLinkUi {
     net: Arc<NetworkEngine>,
     transfer: Arc<TransferEngine>,
     stream: Arc<StreamEngine>,
+    updater: Arc<UpdateEngine>,
     tray_rx: Receiver<TrayCommand>,
     tab: Tab,
     manual_ip_input: String,
@@ -83,6 +85,7 @@ impl PcLinkUi {
         net: Arc<NetworkEngine>,
         transfer: Arc<TransferEngine>,
         stream: Arc<StreamEngine>,
+        updater: Arc<UpdateEngine>,
         tray_rx: Receiver<TrayCommand>,
     ) -> Self {
         install_chinese_fonts(&cc.egui_ctx);
@@ -104,6 +107,7 @@ impl PcLinkUi {
             net,
             transfer,
             stream,
+            updater,
             tray_rx,
             tab: Tab::Dashboard,
             manual_ip_input: String::new(),
@@ -257,6 +261,12 @@ impl PcLinkUi {
             let st = self.state.stream_status.read();
             st.hosting || st.viewing
         };
+        let update_available_ver = self
+            .state
+            .update_status
+            .read()
+            .available_version()
+            .map(|s| s.to_string());
 
         // Brand Header
         ui.horizontal(|ui| {
@@ -304,7 +314,11 @@ impl PcLinkUi {
             ),
             (Tab::ClipboardFiles, "剪切板与文件", None),
             (Tab::Hotkeys, "快捷键与手感", None),
-            (Tab::NetworkOsd, "通用设置", None),
+            (
+                Tab::NetworkOsd,
+                "通用设置",
+                update_available_ver.as_ref().map(|_| "NEW".to_string()),
+            ),
         ];
 
         for (target, label, badge) in nav_items {
@@ -361,6 +375,31 @@ impl PcLinkUi {
             }
 
             ui.add_space(8.0);
+
+            // Compact Update Available Pill if gray rollout matched a newer release
+            if let Some(ref new_ver) = update_available_ver {
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::new(
+                            RichText::new(format!("发现新版本 v{}", new_ver))
+                                .size(11.5)
+                                .color(ACCENT_BLUE),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(74, 136, 255, 20))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(74, 136, 255, 65),
+                        ))
+                        .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("前往通用设置查看更新日志并一键增量升级")
+                    .clicked()
+                {
+                    self.tab = Tab::NetworkOsd;
+                }
+                ui.add_space(6.0);
+            }
 
             // Compact Elevation Pill if non-admin
             if !self.is_admin {
@@ -1924,6 +1963,273 @@ impl PcLinkUi {
 
         ui.add_space(12.0);
 
+        // Software Updates & Gray-Rollout Incremental Upgrade Card
+        section_card(ui, "版本与灰度增量更新", |ui| {
+            let version = env!("CARGO_PKG_VERSION");
+            let upd_status = self.state.update_status.read().clone();
+            let bucket = self.updater.current_bucket();
+            let mut auto_check = cfg.update.auto_check;
+            let mut is_beta = cfg.update.channel.eq_ignore_ascii_case("beta");
+            let is_busy = matches!(
+                upd_status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. }
+            );
+            let channel_label = if is_beta { "体验版 (beta)" } else { "稳定版 (stable)" };
+
+            setting_row(
+                ui,
+                &format!("当前版本 v{}", version),
+                &format!(
+                    "{}  ·  本机灰度分桶 #{:02}  ·  支持 FastCDC 块级增量更新",
+                    channel_label, bucket
+                ),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let check_lbl = if matches!(upd_status, UpdateStatus::Checking) {
+                            "检查中..."
+                        } else {
+                            "检查更新"
+                        };
+                        if ui
+                            .add_enabled(!is_busy, subtle_button(check_lbl, TEXT_PRIMARY))
+                            .clicked()
+                        {
+                            self.updater.check_now(true);
+                        }
+                    });
+                },
+            );
+
+            // Live status panel (only shown once checked or an update hits)
+            match &upd_status {
+                UpdateStatus::Idle => {}
+                UpdateStatus::Checking => {
+                    ui.add_space(8.0);
+                    inline_alert(
+                        ui,
+                        ACCENT_BLUE,
+                        "正在通过加密 HTTPS 查询发布平台最新灰度版本...",
+                        None,
+                        || {},
+                    );
+                }
+                UpdateStatus::UpToDate {
+                    latest_version,
+                    rollout_percent,
+                    bucket,
+                    held_back_by_rollout,
+                } => {
+                    ui.add_space(8.0);
+                    let msg = if *held_back_by_rollout {
+                        format!(
+                            "当前 v{} 已是可用最新版（v{} 正在 {}% 灰度放量中，本机分桶 #{:02}）",
+                            version, latest_version, rollout_percent, bucket
+                        )
+                    } else {
+                        format!("当前 v{} 已是最新版本", version)
+                    };
+                    inline_alert(ui, ACCENT_GREEN, &msg, None, || {});
+                }
+                UpdateStatus::Available(info) => {
+                    ui.add_space(10.0);
+                    egui::Frame::none()
+                        .fill(BG_RECESSED)
+                        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE.gamma_multiply(0.65)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(13.0, 11.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                draw_status_dot(ui, ACCENT_BLUE);
+                                ui.label(
+                                    RichText::new(format!("发现新版本 v{}", info.version))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                if info.rollout_percent < 100 {
+                                    keycap_badge(ui, &format!("灰度 {}%", info.rollout_percent));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let date_part = info
+                                            .published_at
+                                            .split('T')
+                                            .next()
+                                            .filter(|s| !s.is_empty())
+                                            .map(|d| format!("{} · ", d))
+                                            .unwrap_or_default();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}整包 {} · 自动增量复用",
+                                                date_part,
+                                                transfer::format_bytes(info.total_size)
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    },
+                                );
+                            });
+
+                            if !info.notes.trim().is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(info.notes.trim())
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            }
+
+                            ui.add_space(9.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(primary_button("增量更新并重启")).clicked() {
+                                    self.updater.download_and_install();
+                                }
+                                let fallback_url = info.installer_url.clone().unwrap_or_else(|| {
+                                    format!(
+                                        "{}/v1/installer/{}/{}/latest",
+                                        UPDATE_SERVER_BASE_URL, UPDATE_APP_NAME, UPDATE_PLATFORM
+                                    )
+                                });
+                                if ui
+                                    .add(subtle_button("浏览器下载安装包", TEXT_SECONDARY))
+                                    .clicked()
+                                {
+                                    sysutil::open_external_url(&fallback_url);
+                                }
+                            });
+                        });
+                }
+                UpdateStatus::Downloading {
+                    version: new_ver,
+                    done_chunks,
+                    total_chunks,
+                    downloaded_bytes,
+                    reused_bytes,
+                    total_bytes,
+                } => {
+                    ui.add_space(10.0);
+                    let frac = (*done_chunks as f32 / (*total_chunks).max(1) as f32).clamp(0.0, 1.0);
+                    egui::Frame::none()
+                        .fill(BG_RECESSED)
+                        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE.gamma_multiply(0.55)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(13.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "正在拉取增量更新 v{} ({}/{})",
+                                        new_ver, done_chunks, total_chunks
+                                    ))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "本地复用 {} · 下载 {} / 共 {}",
+                                                transfer::format_bytes(*reused_bytes),
+                                                transfer::format_bytes(*downloaded_bytes),
+                                                transfer::format_bytes(*total_bytes)
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(7.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_height(6.0)
+                                    .fill(ACCENT_BLUE),
+                            );
+                        });
+                }
+                UpdateStatus::ReadyToInstall(staged) => {
+                    ui.add_space(10.0);
+                    inline_alert(
+                        ui,
+                        ACCENT_GREEN,
+                        &format!(
+                            "v{} 已下载并完成 SHA-256 校验（复用 {} / 下载 {}）",
+                            staged.version,
+                            transfer::format_bytes(staged.reused_bytes),
+                            transfer::format_bytes(staged.downloaded_bytes)
+                        ),
+                        Some("立即重启安装"),
+                        || {
+                            self.updater.download_and_install();
+                        },
+                    );
+                }
+                UpdateStatus::Installing { version: new_ver } => {
+                    ui.add_space(8.0);
+                    inline_alert(
+                        ui,
+                        ACCENT_BLUE,
+                        &format!("正在原子替换并重启至 PCLink v{}...", new_ver),
+                        None,
+                        || {},
+                    );
+                }
+                UpdateStatus::Error(err) => {
+                    ui.add_space(8.0);
+                    inline_alert(ui, ACCENT_AMBER, err, Some("重试"), || {
+                        self.updater.check_now(true);
+                    });
+                }
+            }
+
+            row_divider(ui);
+
+            setting_row(
+                ui,
+                "启动时自动检查更新",
+                "静默查询发布平台，仅在命中灰度放量且存在新版时提示",
+                |ui| {
+                    if toggle_switch(ui, &mut auto_check).changed() {
+                        let mut c = self.state.config.write();
+                        c.update.auto_check = auto_check;
+                        let _ = c.save();
+                    }
+                },
+            );
+
+            row_divider(ui);
+
+            setting_row(
+                ui,
+                "更新发布轨道",
+                "默认跟随正式版轨道，切换为体验版可优先接收灰度预览",
+                |ui| {
+                    if segmented_control(ui, &mut is_beta, &[(false, "稳定版"), (true, "体验版")]) {
+                        {
+                            let mut c = self.state.config.write();
+                            c.update.channel = if is_beta {
+                                "beta".to_string()
+                            } else {
+                                "stable".to_string()
+                            };
+                            let _ = c.save();
+                        }
+                        self.updater.check_now(true);
+                    }
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+
         // About & Contact Author Card (version read dynamically from Cargo metadata)
         section_card(ui, "关于 PCLink", |ui| {
             let version = env!("CARGO_PKG_VERSION");
@@ -2324,8 +2630,13 @@ fn sidebar_nav_item(
         );
 
         if let Some(b) = badge {
-            let is_live = b == "LIVE";
-            let b_col = if is_live { ACCENT_GREEN } else { TEXT_MUTED };
+            let b_col = if b == "LIVE" {
+                ACCENT_GREEN
+            } else if b == "NEW" {
+                ACCENT_BLUE
+            } else {
+                TEXT_MUTED
+            };
             p.text(
                 Pos2::new(rect.right() - 10.0, rect.center().y),
                 Align2::RIGHT_CENTER,

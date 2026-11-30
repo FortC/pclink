@@ -8,10 +8,22 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
         return;
     }
+
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_string());
+    let mut ver_nums = pkg_ver
+        .split(['.', '-'])
+        .take(3)
+        .map(|s| s.parse::<u16>().unwrap_or(0));
+    let v_major = ver_nums.next().unwrap_or(1);
+    let v_minor = ver_nums.next().unwrap_or(0);
+    let v_patch = ver_nums.next().unwrap_or(0);
+    let ver_commas = format!("{},{},{},0", v_major, v_minor, v_patch);
+    let ver_quad = format!("{}.{}.{}.0", v_major, v_minor, v_patch);
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -31,8 +43,8 @@ fn main() {
         r#"1 ICON "{ico}"
 
 1 VERSIONINFO
-FILEVERSION 1,6,0,0
-PRODUCTVERSION 1,6,0,0
+FILEVERSION {ver_commas}
+PRODUCTVERSION {ver_commas}
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -42,11 +54,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Caoyuhao"
       VALUE "FileDescription", "PCLink - LAN Keyboard, Mouse, Clipboard, File & Game Streaming"
-      VALUE "FileVersion", "1.6.0.0"
+      VALUE "FileVersion", "{ver_quad}"
       VALUE "InternalName", "pclink"
       VALUE "OriginalFilename", "pclink.exe"
       VALUE "ProductName", "PCLink"
-      VALUE "ProductVersion", "1.6.0"
+      VALUE "ProductVersion", "{pkg_ver}"
       VALUE "LegalCopyright", "Copyright (c) 2026 Caoyuhao"
     END
   END
@@ -56,7 +68,10 @@ BEGIN
   END
 END
 "#,
-        ico = ico_escaped
+        ico = ico_escaped,
+        ver_commas = ver_commas,
+        ver_quad = ver_quad,
+        pkg_ver = pkg_ver
     );
     fs::write(&rc_path, rc_content).expect("write pclink.rc");
 

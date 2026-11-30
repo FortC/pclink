@@ -1,7 +1,7 @@
 ﻿; PCLink Inno Setup 6 Installer Script
 
 #define MyAppName "PCLink"
-#define MyAppVersion "1.6.0"
+#define MyAppVersion "1.6.1"
 #define MyAppPublisher "Caoyuhao"
 #define MyAppURL "https://www.clblog.online"
 #define MyAppExeName "pclink.exe"

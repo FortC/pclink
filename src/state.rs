@@ -240,6 +240,7 @@ pub struct AppState {
     pub transfer_progress: RwLock<Option<TransferProgress>>,
     pub transfer_history: RwLock<Vec<TransferRecord>>,
     pub stream_status: RwLock<StreamStatus>,
+    pub update_status: RwLock<crate::updater::UpdateStatus>,
 }
 
 pub fn mouse_switch_btn_to_u8(btn: MouseSwitchButton) -> u8 {
@@ -310,6 +311,7 @@ impl AppState {
             transfer_progress: RwLock::new(None),
             transfer_history: RwLock::new(Vec::new()),
             stream_status: RwLock::new(StreamStatus::default()),
+            update_status: RwLock::new(crate::updater::UpdateStatus::Idle),
         })
     }
 

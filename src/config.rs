@@ -319,6 +319,31 @@ impl Default for StreamConfig {
     }
 }
 
+pub fn generate_anonymous_client_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    /// Automatically check for gray-rollout updates in the background on startup
+    pub auto_check: bool,
+    /// Release channel ("stable" by default, or "beta" for early preview builds)
+    pub channel: String,
+    /// Persistent anonymous random client ID used strictly for deterministic
+    /// local gray-rollout bucket assignment `sha256("pclink:<id>") % 100`.
+    pub client_id: String,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            channel: "stable".to_string(),
+            client_id: generate_anonymous_client_id(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub device_id: u64,
@@ -349,6 +374,8 @@ pub struct AppConfig {
     pub clipboard_sync: ClipboardSyncConfig,
     #[serde(default)]
     pub stream: StreamConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
     pub hotkeys: HotkeyConfig,
     pub manual_peers: Vec<String>,
     pub osd_enabled: bool,
@@ -387,6 +414,7 @@ impl Default for AppConfig {
             edge_switch: EdgeSwitchConfig::default(),
             clipboard_sync: ClipboardSyncConfig::default(),
             stream: StreamConfig::default(),
+            update: UpdateConfig::default(),
             hotkeys: HotkeyConfig::default(),
             manual_peers: Vec::new(),
             osd_enabled: true,
@@ -416,14 +444,36 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(data) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&data) {
+                let mut needs_save = false;
                 if cfg.device_id == 0 {
                     cfg.device_id = rand::random::<u64>() | 1;
+                    needs_save = true;
                 }
                 if cfg.slot == 0 || cfg.slot > 4 {
                     cfg.slot = 1;
+                    needs_save = true;
+                }
+                if cfg.update.client_id.trim().is_empty() || !data.contains("\"client_id\"") {
+                    if cfg.update.client_id.trim().is_empty() {
+                        cfg.update.client_id = generate_anonymous_client_id();
+                    }
+                    needs_save = true;
+                }
+                if cfg.update.channel.trim().is_empty()
+                    || !cfg
+                        .update
+                        .channel
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+                {
+                    cfg.update.channel = "stable".to_string();
+                    needs_save = true;
                 }
                 cfg.mouse_sensitivity = cfg.mouse_sensitivity.clamp(0.25, 3.0);
                 cfg.edge_switch.dwell_secs = cfg.edge_switch.dwell_secs.clamp(0.3, 10.0);
+                if needs_save {
+                    let _ = cfg.save();
+                }
                 return cfg;
             }
         }
