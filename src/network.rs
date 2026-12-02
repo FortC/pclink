@@ -1200,6 +1200,11 @@ impl NetworkEngine {
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| "对方设备".to_string());
                     let preview: String = text.chars().take(60).collect();
+                    let full_text = if text.len() <= 256 * 1024 {
+                        Some(text.clone())
+                    } else {
+                        None
+                    };
                     self.state.push_transfer_record(crate::state::TransferRecord {
                         is_outgoing: false,
                         kind: crate::state::TransferKind::Text,
@@ -1209,6 +1214,7 @@ impl NetworkEngine {
                         saved_dir: None,
                         saved_paths: Vec::new(),
                         text_preview: Some(preview),
+                        full_text,
                         time_label: "实时".to_string(),
                     });
                 }

@@ -470,7 +470,7 @@ impl AppConfig {
                     needs_save = true;
                 }
                 cfg.mouse_sensitivity = cfg.mouse_sensitivity.clamp(0.25, 3.0);
-                cfg.edge_switch.dwell_secs = cfg.edge_switch.dwell_secs.clamp(0.3, 10.0);
+                cfg.edge_switch.dwell_secs = cfg.edge_switch.dwell_secs.clamp(0.2, 10.0);
                 if needs_save {
                     let _ = cfg.save();
                 }

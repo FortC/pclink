@@ -86,6 +86,8 @@ pub struct PcLinkUi {
     /// Extra rapid repaints right after first visible frame so heavy Windows logon DWM/GL init
     /// can never stall on an unpresented initial frame.
     startup_paint_frames: u8,
+    /// Easy-series PL master logo texture displayed in the sidebar header.
+    brand_tex: egui::TextureHandle,
 }
 
 impl PcLinkUi {
@@ -111,6 +113,15 @@ impl PcLinkUi {
         let pin_draft = state.config.read().group_code.clone();
         let autostart_enabled = sysutil::is_autostart_enabled();
         let hidden_init = !state.ui_visible.load(Ordering::Relaxed);
+        let brand_img = egui::ColorImage::from_rgba_unmultiplied(
+            [crate::tray::APP_ICON_SIZE, crate::tray::APP_ICON_SIZE],
+            &crate::tray::app_icon_rgba_64(),
+        );
+        let brand_tex = cc.egui_ctx.load_texture(
+            "pclink_easy_pl_brand",
+            brand_img,
+            egui::TextureOptions::LINEAR,
+        );
 
         Self {
             state,
@@ -131,6 +142,7 @@ impl PcLinkUi {
             started_offscreen: hidden_init,
             initial_hide_frames_left: if hidden_init { 2 } else { 0 },
             startup_paint_frames: 3,
+            brand_tex,
         }
     }
 
@@ -159,7 +171,88 @@ impl PcLinkUi {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     ctx.request_repaint();
                 }
+                TrayCommand::CheckUpdate => {
+                    self.initial_hide_frames_left = 0;
+                    self.hidden_to_tray = false;
+                    self.startup_paint_frames = 3;
+                    self.tab = Tab::NetworkOsd;
+                    self.state.ui_visible.store(true, Ordering::Release);
+                    self.restore_from_offscreen_if_needed(ctx);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.updater.check_now(true);
+                    ctx.request_repaint();
+                }
             }
+        }
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
+        let dropped_paths: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+
+        if !dropped_paths.is_empty() {
+            let has_peers = !self.state.peers.read().is_empty();
+            if has_peers {
+                let count = dropped_paths.len();
+                self.transfer.broadcast_job(BulkJob::Files(dropped_paths));
+                self.state.set_status(format!("已开始发送拖入的 {} 个文件/文件夹", count));
+            } else {
+                self.state
+                    .set_status("暂未连接局域网设备，请连接后再拖放发送文件");
+            }
+        }
+
+        if hovered_count > 0 {
+            let has_peers = !self.state.peers.read().is_empty();
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("pclink_drop_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(11, 13, 18, 215),
+            );
+            let box_rect = screen.shrink(28.0);
+            let accent = if has_peers { ACCENT_BLUE } else { ACCENT_AMBER };
+            painter.rect(
+                box_rect,
+                Rounding::same(12.0),
+                Color32::from_rgba_unmultiplied(23, 27, 37, 230),
+                Stroke::new(1.8_f32, accent),
+            );
+            let headline = if has_peers {
+                format!("松手立即发送 {} 个文件/文件夹到已连接设备", hovered_count)
+            } else {
+                "暂未连接局域网设备，无法发送文件".to_string()
+            };
+            painter.text(
+                box_rect.center() - Vec2::new(0.0, 10.0),
+                Align2::CENTER_CENTER,
+                headline,
+                FontId::proportional(16.0),
+                TEXT_PRIMARY,
+            );
+            painter.text(
+                box_rect.center() + Vec2::new(0.0, 16.0),
+                Align2::CENTER_CENTER,
+                if has_peers {
+                    "通过独立 TCP 45681 高速侧信道直传，不影响键鼠延迟"
+                } else {
+                    "请先在另一台电脑运行 PCLink 或在首页输入对方 IP 直连"
+                },
+                FontId::proportional(12.0),
+                TEXT_SECONDARY,
+            );
         }
     }
 
@@ -314,6 +407,9 @@ impl eframe::App for PcLinkUi {
                         Tab::NetworkOsd => self.render_network_osd_tab(ui),
                     });
             });
+
+        // 4. Global File/Folder Drag-and-Drop Overlay
+        self.handle_drag_and_drop(ctx);
     }
 }
 
@@ -335,9 +431,12 @@ impl PcLinkUi {
             .available_version()
             .map(|s| s.to_string());
 
-        // Brand Header
+        // Brand Header (Easy-series PL Logo)
         ui.horizontal(|ui| {
-            draw_brand_mark(ui, 24.0);
+            ui.add(
+                egui::Image::new((self.brand_tex.id(), Vec2::splat(26.0)))
+                    .rounding(Rounding::same(4.0)),
+            );
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.add_space(1.0);
@@ -718,6 +817,13 @@ impl PcLinkUi {
         };
 
         let mut switch_target: Option<u64> = None;
+        let mut stream_target: Option<(u64, String, std::net::SocketAddr)> = None;
+        let mut copy_ip_target: Option<String> = None;
+        let primary_local_ip = self
+            .local_ips
+            .first()
+            .cloned()
+            .unwrap_or_default();
 
         if peers.is_empty() {
             // Side-by-side: Local device card + Clean searching card
@@ -726,27 +832,29 @@ impl PcLinkUi {
                     ui.allocate_ui_with_layout(
                         Vec2::new(card_w, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            if render_device_card(
-                                ui,
-                                DeviceCardProps {
-                                    slot: cfg.slot,
-                                    name: &cfg.device_name,
-                                    subtitle: "本机",
-                                    ip: &local_ip_display,
-                                    hotkey: &local_hk,
-                                    rtt_ms: None,
-                                    link_tag: None,
-                                    is_active: local_active,
-                                    is_local: true,
-                                    is_laptop_icon: is_local_laptop,
-                                    forwarding_kb: cap_kb,
-                                    forwarding_ms: cap_ms,
-                                    remote_paused: false,
-                                },
-                            ) {
-                                switch_target = Some(cfg.device_id);
+                        |ui| match render_device_card(
+                            ui,
+                            DeviceCardProps {
+                                slot: cfg.slot,
+                                name: &cfg.device_name,
+                                subtitle: "本机",
+                                ip: &local_ip_display,
+                                hotkey: &local_hk,
+                                rtt_ms: None,
+                                link_tag: None,
+                                is_active: local_active,
+                                is_local: true,
+                                is_laptop_icon: is_local_laptop,
+                                forwarding_kb: cap_kb,
+                                forwarding_ms: cap_ms,
+                                remote_paused: false,
+                            },
+                        ) {
+                            DeviceCardAction::Switch => switch_target = Some(cfg.device_id),
+                            DeviceCardAction::CopyIp if !primary_local_ip.is_empty() => {
+                                copy_ip_target = Some(primary_local_ip.clone());
                             }
+                            _ => {}
                         },
                     );
                     ui.add_space(gap);
@@ -759,7 +867,7 @@ impl PcLinkUi {
                     );
                 });
             } else {
-                if render_device_card(
+                match render_device_card(
                     ui,
                     DeviceCardProps {
                         slot: cfg.slot,
@@ -777,7 +885,11 @@ impl PcLinkUi {
                         remote_paused: false,
                     },
                 ) {
-                    switch_target = Some(cfg.device_id);
+                    DeviceCardAction::Switch => switch_target = Some(cfg.device_id),
+                    DeviceCardAction::CopyIp if !primary_local_ip.is_empty() => {
+                        copy_ip_target = Some(primary_local_ip.clone());
+                    }
+                    _ => {}
                 }
                 ui.add_space(10.0);
                 render_waiting_peer_card(ui, &cfg.group_code);
@@ -801,7 +913,7 @@ impl PcLinkUi {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 if idx == 0 {
-                                    if render_device_card(
+                                    match render_device_card(
                                         ui,
                                         DeviceCardProps {
                                             slot: cfg.slot,
@@ -819,7 +931,15 @@ impl PcLinkUi {
                                             remote_paused: false,
                                         },
                                     ) {
-                                        switch_target = Some(cfg.device_id);
+                                        DeviceCardAction::Switch => {
+                                            switch_target = Some(cfg.device_id);
+                                        }
+                                        DeviceCardAction::CopyIp
+                                            if !primary_local_ip.is_empty() =>
+                                        {
+                                            copy_ip_target = Some(primary_local_ip.clone());
+                                        }
+                                        _ => {}
                                     }
                                 } else {
                                     let p = &peers[idx - 1];
@@ -831,7 +951,7 @@ impl PcLinkUi {
                                         .unwrap_or_default();
                                     let link_tag = peer_link_tag(p, cfg.mouse_transport);
                                     let p_laptop = p.name.contains("笔记本") || p.slot == 2;
-                                    if render_device_card(
+                                    match render_device_card(
                                         ui,
                                         DeviceCardProps {
                                             slot: p.slot,
@@ -849,7 +969,20 @@ impl PcLinkUi {
                                             remote_paused: p.remote_paused,
                                         },
                                     ) {
-                                        switch_target = Some(p.device_id);
+                                        DeviceCardAction::Switch => {
+                                            switch_target = Some(p.device_id);
+                                        }
+                                        DeviceCardAction::Stream => {
+                                            stream_target = Some((
+                                                p.device_id,
+                                                p.name.clone(),
+                                                p.stream_addr,
+                                            ));
+                                        }
+                                        DeviceCardAction::CopyIp => {
+                                            copy_ip_target = Some(p.ip.clone());
+                                        }
+                                        DeviceCardAction::None => {}
                                     }
                                 }
                             },
@@ -861,7 +994,7 @@ impl PcLinkUi {
                 }
             }
         } else {
-            if render_device_card(
+            match render_device_card(
                 ui,
                 DeviceCardProps {
                     slot: cfg.slot,
@@ -879,7 +1012,11 @@ impl PcLinkUi {
                     remote_paused: false,
                 },
             ) {
-                switch_target = Some(cfg.device_id);
+                DeviceCardAction::Switch => switch_target = Some(cfg.device_id),
+                DeviceCardAction::CopyIp if !primary_local_ip.is_empty() => {
+                    copy_ip_target = Some(primary_local_ip.clone());
+                }
+                _ => {}
             }
             for p in &peers {
                 ui.add_space(8.0);
@@ -891,7 +1028,7 @@ impl PcLinkUi {
                     .unwrap_or_default();
                 let link_tag = peer_link_tag(p, cfg.mouse_transport);
                 let p_laptop = p.name.contains("笔记本") || p.slot == 2;
-                if render_device_card(
+                match render_device_card(
                     ui,
                     DeviceCardProps {
                         slot: p.slot,
@@ -909,7 +1046,12 @@ impl PcLinkUi {
                         remote_paused: p.remote_paused,
                     },
                 ) {
-                    switch_target = Some(p.device_id);
+                    DeviceCardAction::Switch => switch_target = Some(p.device_id),
+                    DeviceCardAction::Stream => {
+                        stream_target = Some((p.device_id, p.name.clone(), p.stream_addr));
+                    }
+                    DeviceCardAction::CopyIp => copy_ip_target = Some(p.ip.clone()),
+                    DeviceCardAction::None => {}
                 }
             }
         }
@@ -917,13 +1059,101 @@ impl PcLinkUi {
         if let Some(tid) = switch_target {
             self.state.switch_to_device(tid);
         }
+        if let Some((pid, pname, saddr)) = stream_target {
+            self.stream.start_viewing(pid, pname, saddr);
+        }
+        if let Some(ip_str) = copy_ip_target {
+            if clipboard::write_clipboard_text(&ip_str) {
+                self.state
+                    .set_status(format!("已复制 IP 地址：{}", ip_str));
+            }
+        }
 
         ui.add_space(16.0);
 
-        // Section: Peripheral Sharing
-        section_card(ui, "本机外设共享", |ui| {
+        // Section: Peripheral Sharing + One-Click Desk Scene Presets
+        section_card(ui, "本机外设共享与一键场景", |ui| {
             let mut share_kb = cfg.share_keyboard;
             let mut share_ms = cfg.share_mouse;
+
+            setting_row(
+                ui,
+                "一键桌面场景预设",
+                "自动匹配槽位、键鼠共享与屏幕边缘方向，免逐项折腾",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(subtle_button("主控台式机", TEXT_PRIMARY))
+                            .on_hover_text("槽位 [1] · 键鼠全共享 · 下边缘停留切向笔记本")
+                            .clicked()
+                        {
+                            {
+                                let mut c = self.state.config.write();
+                                c.slot = 1;
+                                c.share_keyboard = true;
+                                c.share_mouse = true;
+                                c.edge_switch.enabled = true;
+                                c.edge_switch.top = false;
+                                c.edge_switch.bottom = true;
+                                c.edge_switch.left = false;
+                                c.edge_switch.right = false;
+                                let _ = c.save();
+                            }
+                            self.state.recompute_capture_flags();
+                            self.state.broadcast_local_meta();
+                            self.state.set_status(
+                                "已应用「主控台式机」场景：槽位 [1] · 键鼠共享 · 下边缘切换",
+                            );
+                        }
+                        if ui
+                            .add(subtle_button("前置笔记本", TEXT_PRIMARY))
+                            .on_hover_text("槽位 [2] · 仅共享键盘（触控板永远可用）· 上边缘停留切回台式机")
+                            .clicked()
+                        {
+                            {
+                                let mut c = self.state.config.write();
+                                c.slot = 2;
+                                c.share_keyboard = true;
+                                c.share_mouse = false;
+                                c.edge_switch.enabled = true;
+                                c.edge_switch.top = true;
+                                c.edge_switch.bottom = false;
+                                c.edge_switch.left = false;
+                                c.edge_switch.right = false;
+                                let _ = c.save();
+                            }
+                            self.state.recompute_capture_flags();
+                            self.state.broadcast_local_meta();
+                            self.state.set_status(
+                                "已应用「前置笔记本」场景：槽位 [2] · 仅转发键盘（保留触控板）· 上边缘切换",
+                            );
+                        }
+                        if ui
+                            .add(subtle_button("对称双机", TEXT_SECONDARY))
+                            .on_hover_text("键鼠全共享 · 开启左右边缘停留自由切换")
+                            .clicked()
+                        {
+                            {
+                                let mut c = self.state.config.write();
+                                c.share_keyboard = true;
+                                c.share_mouse = true;
+                                c.edge_switch.enabled = true;
+                                c.edge_switch.top = false;
+                                c.edge_switch.bottom = false;
+                                c.edge_switch.left = true;
+                                c.edge_switch.right = true;
+                                let _ = c.save();
+                            }
+                            self.state.recompute_capture_flags();
+                            self.state.broadcast_local_meta();
+                            self.state
+                                .set_status("已应用「对称双机」场景：键鼠全共享 · 左右边缘切换");
+                        }
+                    });
+                },
+            );
+
+            row_divider(ui);
 
             setting_row(
                 ui,
@@ -994,7 +1224,7 @@ impl PcLinkUi {
                                 ui.add_space(6.0);
                                 if ui
                                     .add(
-                                        egui::Slider::new(&mut es.dwell_secs, 0.3..=5.0)
+                                        egui::Slider::new(&mut es.dwell_secs, 0.2..=5.0)
                                             .step_by(0.1)
                                             .suffix(" 秒"),
                                     )
@@ -1002,9 +1232,20 @@ impl PcLinkUi {
                                 {
                                     changed = true;
                                 }
-                                if ui.add(subtle_button("默认", TEXT_SECONDARY)).clicked() {
-                                    es.dwell_secs = 3.0;
-                                    changed = true;
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (secs, lbl) in [
+                                    (0.5f32, "0.5s 极速"),
+                                    (1.0f32, "1.0s 流畅"),
+                                    (2.0f32, "2.0s 稳妥"),
+                                    (3.0f32, "3.0s 防误触"),
+                                ] {
+                                    let mut active = (es.dwell_secs - secs).abs() < 0.05;
+                                    if toggle_chip(ui, lbl, &mut active) {
+                                        es.dwell_secs = secs;
+                                        changed = true;
+                                    }
                                 }
                             });
                             ui.add_space(6.0);
@@ -1074,13 +1315,47 @@ impl PcLinkUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("已保存").size(11.5).color(TEXT_MUTED));
                     let mut to_remove: Option<String> = None;
+                    let mut to_reconnect: Option<String> = None;
                     for addr in &saved_peers {
-                        if ui
-                            .add(subtle_button(&format!("{}  ×", addr), TEXT_SECONDARY))
-                            .clicked()
-                        {
-                            to_remove = Some(addr.clone());
-                        }
+                        egui::Frame::none()
+                            .fill(BG_RECESSED)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(addr).size(11.5).color(TEXT_PRIMARY),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text("点击立即尝试重连此地址")
+                                        .clicked()
+                                    {
+                                        to_reconnect = Some(addr.clone());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(11.5).color(TEXT_MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text("删除此已保存地址")
+                                        .clicked()
+                                    {
+                                        to_remove = Some(addr.clone());
+                                    }
+                                });
+                            });
+                    }
+                    if let Some(ip) = to_reconnect {
+                        self.net.connect_manual(&ip);
                     }
                     if let Some(rm) = to_remove {
                         let mut c = self.state.config.write();
@@ -1333,7 +1608,7 @@ impl PcLinkUi {
         page_header(
             ui,
             "剪切板与文件",
-            "独立 TCP 45681 通道传输，大文件复制不影响键鼠响应延迟",
+            "独立 TCP 45681 通道传输 · 支持 Ctrl+C/V 或直接把文件拖到任意窗口发送",
             |ui| {
                 if ui
                     .add_enabled(has_peers, primary_button("发送文件"))
@@ -1513,6 +1788,13 @@ impl PcLinkUi {
                             {
                                 let _ = clipboard::write_clipboard_files(&rec.saved_paths);
                                 self.state.set_status("已重新写入剪切板，可直接按 Ctrl+V");
+                            }
+                            if let Some(ref txt) = rec.full_text {
+                                if ui.add(subtle_button("复制文字", TEXT_PRIMARY)).clicked() {
+                                    if clipboard::write_clipboard_text(txt) {
+                                        self.state.set_status("已将历史文字重新写入剪切板");
+                                    }
+                                }
                             }
                             ui.label(
                                 RichText::new(format!(
@@ -2635,17 +2917,6 @@ fn draw_status_dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.0, color);
 }
 
-fn draw_brand_mark(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(6.0), ACCENT_BLUE);
-    let a = Pos2::new(rect.left() + size * 0.34, rect.top() + size * 0.36);
-    let b = Pos2::new(rect.left() + size * 0.66, rect.top() + size * 0.64);
-    p.line_segment([a, b], Stroke::new(1.8_f32, Color32::WHITE));
-    p.circle_filled(a, size * 0.14, Color32::WHITE);
-    p.circle_filled(b, size * 0.14, Color32::WHITE);
-}
-
 fn sidebar_nav_item(
     ui: &mut egui::Ui,
     tab: Tab,
@@ -2959,7 +3230,15 @@ fn draw_device_glyph(p: &egui::Painter, rect: Rect, is_laptop: bool, col: Color3
     }
 }
 
-fn render_device_card(ui: &mut egui::Ui, props: DeviceCardProps<'_>) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceCardAction {
+    None,
+    Switch,
+    Stream,
+    CopyIp,
+}
+
+fn render_device_card(ui: &mut egui::Ui, props: DeviceCardProps<'_>) -> DeviceCardAction {
     let accent = if props.remote_paused {
         ACCENT_AMBER
     } else if props.is_local {
@@ -2978,7 +3257,7 @@ fn render_device_card(ui: &mut egui::Ui, props: DeviceCardProps<'_>) -> bool {
         Stroke::new(1.0_f32, BORDER_SUBTLE)
     };
 
-    let mut clicked = false;
+    let mut action = DeviceCardAction::None;
     let resp = egui::Frame::none()
         .fill(bg)
         .stroke(stroke)
@@ -3033,19 +3312,25 @@ fn render_device_card(ui: &mut egui::Ui, props: DeviceCardProps<'_>) -> bool {
 
             ui.add_space(10.0);
 
-            // Middle row: IP + Hotkey
+            // Middle row: Click-to-copy IP + Hotkey
             ui.horizontal(|ui| {
                 let ip_w = (ui.available_width() - 108.0).max(80.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(ip_w, 16.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(props.ip).size(11.5).color(TEXT_SECONDARY),
+                        let ip_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(props.ip).size(11.5).color(TEXT_SECONDARY),
+                                )
+                                .sense(Sense::click())
+                                .truncate(),
                             )
-                            .truncate(),
-                        );
+                            .on_hover_text("点击复制 IP 地址");
+                        if ip_resp.clicked() {
+                            action = DeviceCardAction::CopyIp;
+                        }
                     },
                 );
                 if !props.hotkey.is_empty() && props.hotkey != "未设置" {
@@ -3057,7 +3342,7 @@ fn render_device_card(ui: &mut egui::Ui, props: DeviceCardProps<'_>) -> bool {
 
             ui.add_space(10.0);
 
-            // Bottom row: Status/Link telemetry + Switch action
+            // Bottom row: Status/Link telemetry + Quick Stream & Switch actions
             ui.horizontal(|ui| {
                 if props.is_active {
                     draw_status_dot(ui, accent);
@@ -3085,7 +3370,16 @@ fn render_device_card(ui: &mut egui::Ui, props: DeviceCardProps<'_>) -> bool {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !props.is_active {
                         if ui.add(subtle_button("切换", TEXT_PRIMARY)).clicked() {
-                            clicked = true;
+                            action = DeviceCardAction::Switch;
+                        }
+                    }
+                    if !props.is_local {
+                        if ui
+                            .add(subtle_button("串流", TEXT_SECONDARY))
+                            .on_hover_text("一键观看对方低延迟画面串流")
+                            .clicked()
+                        {
+                            action = DeviceCardAction::Stream;
                         }
                     }
                     if let Some(rtt) = props.rtt_ms {
@@ -3101,7 +3395,13 @@ fn render_device_card(ui: &mut egui::Ui, props: DeviceCardProps<'_>) -> bool {
         })
         .response;
 
-    clicked || resp.interact(Sense::click()).clicked()
+    if action != DeviceCardAction::None {
+        action
+    } else if resp.interact(Sense::click()).clicked() {
+        DeviceCardAction::Switch
+    } else {
+        DeviceCardAction::None
+    }
 }
 
 fn render_waiting_peer_card(ui: &mut egui::Ui, group_code: &str) {

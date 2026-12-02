@@ -51,6 +51,7 @@ pub struct TransferRecord {
     pub saved_dir: Option<PathBuf>,
     pub saved_paths: Vec<PathBuf>,
     pub text_preview: Option<String>,
+    pub full_text: Option<String>,
     pub time_label: String,
 }
 

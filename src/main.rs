@@ -95,6 +95,9 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    // Set explicit Windows AppUserModelID so taskbar & shortcuts always show our Easy PL icon
+    sysutil::set_app_user_model_id();
+
     // Boost Windows timer precision to 1ms for ultra-low-latency UDP coalescing & smooth OSD
     sysutil::enable_high_res_timer();
 
@@ -149,12 +152,12 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
-    // Window icon generated programmatically (32x32 crisp RGBA)
-    let icon_rgba = tray::generate_app_icon_rgba(32);
+    // Window & taskbar icon from Easy-series PL master logo (64x64 RGBA)
+    let icon_rgba = tray::app_icon_rgba_64();
     let icon_data = Arc::new(egui::IconData {
         rgba: icon_rgba,
-        width: 32,
-        height: 32,
+        width: tray::APP_ICON_SIZE as u32,
+        height: tray::APP_ICON_SIZE as u32,
     });
 
     let mut viewport = egui::ViewportBuilder::default()

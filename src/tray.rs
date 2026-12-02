@@ -1,7 +1,8 @@
 //! Native Win32 System Tray Icon & Context Menu
 //!
-//! Zero external `.ico` dependencies: builds a crisp 32x32 anti-aliased RGBA icon
-//! programmatically and handles tray click / right-click popup menus on its own thread.
+//! Uses the embedded Easy-series multi-resolution Windows icon (`assets/icons/icon.ico`)
+//! at native system tray DPI (`SM_CXSMICON`/`SM_CYSMICON`), with clean 64x64 RGBA fallback
+//! for window titlebar & sidebar branding, plus dynamic device names & Explorer restart recovery.
 
 use crate::state::AppState;
 use crossbeam_channel::Sender;
@@ -10,9 +11,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const APP_ICON_SIZE: usize = 64;
+const APP_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icons/icon_64x64.rgba");
+
+/// Returns the crisp 64x64 Easy-series `PL` logo RGBA pixels for window/taskbar/UI branding.
+pub fn app_icon_rgba_64() -> Vec<u8> {
+    APP_ICON_64_RGBA.to_vec()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
     ShowWindow,
+    CheckUpdate,
 }
 
 static TRAY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -35,11 +45,12 @@ use windows::{
     },
     Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
-        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        TrackPopupMenu, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_ENDSESSION,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
+        DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
+        MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_ENDSESSION, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
     },
 };
 
@@ -54,11 +65,17 @@ const IDM_SLOT1: usize = 1002;
 #[cfg(windows)]
 const IDM_SLOT2: usize = 1003;
 #[cfg(windows)]
+const IDM_SLOT3: usize = 1008;
+#[cfg(windows)]
+const IDM_SLOT4: usize = 1009;
+#[cfg(windows)]
 const IDM_TOGGLE: usize = 1004;
 #[cfg(windows)]
 const IDM_PAUSE: usize = 1005;
 #[cfg(windows)]
 const IDM_RESET: usize = 1006;
+#[cfg(windows)]
+const IDM_CHECK_UPDATE: usize = 1010;
 #[cfg(windows)]
 const IDM_EXIT: usize = 1007;
 
@@ -131,7 +148,7 @@ pub fn start_system_tray(state: Arc<AppState>, cmd_tx: Sender<TrayCommand>) {
                 };
                 TRAY_HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
 
-                let hicon = create_programmatic_icon();
+                let hicon = load_tray_icon(hinstance);
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                     hWnd: hwnd,
@@ -141,7 +158,12 @@ pub fn start_system_tray(state: Arc<AppState>, cmd_tx: Sender<TrayCommand>) {
                     hIcon: hicon,
                     ..Default::default()
                 };
-                let tip: Vec<u16> = "PCLink · 极速局域网键鼠互通".encode_utf16().collect();
+                let tip: Vec<u16> = format!(
+                    "PCLink v{} · 局域网键鼠互通与画面串流",
+                    env!("CARGO_PKG_VERSION")
+                )
+                .encode_utf16()
+                .collect();
                 for (i, ch) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
                     nid.szTip[i] = *ch;
                 }
@@ -182,68 +204,31 @@ pub fn start_system_tray(state: Arc<AppState>, cmd_tx: Sender<TrayCommand>) {
     }
 }
 
-/// Generates a crisp 32x32 linked-devices cyan/emerald emblem for the Windows tray & window icon.
-pub fn generate_app_icon_rgba(size: usize) -> Vec<u8> {
-    let mut rgba = vec![0u8; size * size * 4];
-    let s = size as f32;
-    let cx = s * 0.5;
-    let cy = s * 0.5;
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            // Rounded square background badge
-            let r = s * 0.24;
-            let half = s * 0.45 - r;
-            let dx = (fx - cx).abs() - half;
-            let dy = (fy - cy).abs() - half;
-            let dist = (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)) - r;
-            let bg_cov = (0.5 - dist).clamp(0.0, 1.0);
-            if bg_cov <= 0.001 {
-                continue;
-            }
-
-            // Diagonal vibrant slate->sky->emerald gradient
-            let t = ((fx + fy) / (2.0 * s)).clamp(0.0, 1.0);
-            let mut cr = 18.0 + t * 20.0;
-            let mut cg = 115.0 + t * 90.0;
-            let mut cb = 225.0 - t * 65.0;
-
-            // Two crisp interconnected nodes (Desktop + Laptop link)
-            let d1 = (fx - s * 0.34).hypot(fy - s * 0.38) - s * 0.14;
-            let d2 = (fx - s * 0.66).hypot(fy - s * 0.62) - s * 0.14;
-            // Connecting bridge line
-            let ax = s * 0.34;
-            let ay = s * 0.38;
-            let bx = s * 0.66;
-            let by = s * 0.62;
-            let vx = bx - ax;
-            let vy = by - ay;
-            let proj = (((fx - ax) * vx + (fy - ay) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
-            let dl = (fx - (ax + proj * vx)).hypot(fy - (ay + proj * vy)) - s * 0.055;
-
-            let glyph_cov = (0.5 - d1.min(d2).min(dl)).clamp(0.0, 1.0);
-            if glyph_cov > 0.0 {
-                cr = cr * (1.0 - glyph_cov) + 255.0 * glyph_cov;
-                cg = cg * (1.0 - glyph_cov) + 255.0 * glyph_cov;
-                cb = cb * (1.0 - glyph_cov) + 255.0 * glyph_cov;
-            }
-
-            let idx = (y * size + x) * 4;
-            rgba[idx] = cr.clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = cg.clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = cb.clamp(0.0, 255.0) as u8;
-            rgba[idx + 3] = (bg_cov * 255.0).clamp(0.0, 255.0) as u8;
+/// Loads the embedded Easy-series multi-layer icon (resource ID 1) at native system tray DPI,
+/// falling back cleanly to the embedded 64x64 RGBA buffer if resource loading is unavailable.
+#[cfg(windows)]
+unsafe fn load_tray_icon(hinstance: windows::Win32::Foundation::HMODULE) -> HICON {
+    let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+    let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+    if let Ok(handle) = LoadImageW(
+        hinstance,
+        PCWSTR(1usize as *const u16),
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_DEFAULTCOLOR,
+    ) {
+        if !handle.is_invalid() {
+            return HICON(handle.0);
         }
     }
-    rgba
+    create_icon_from_rgba64()
 }
 
 #[cfg(windows)]
-unsafe fn create_programmatic_icon() -> HICON {
-    let size = 32usize;
-    let rgba = generate_app_icon_rgba(size);
+unsafe fn create_icon_from_rgba64() -> HICON {
+    let size = APP_ICON_SIZE;
+    let rgba = APP_ICON_64_RGBA;
     let mut bgra = vec![0u8; size * size * 4];
     for i in 0..(size * size) {
         bgra[i * 4] = rgba[i * 4 + 2];
@@ -385,6 +370,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 IDM_SLOT2 => {
                     ctx.state.switch_to_slot(2);
                 }
+                IDM_SLOT3 => {
+                    ctx.state.switch_to_slot(3);
+                }
+                IDM_SLOT4 => {
+                    ctx.state.switch_to_slot(4);
+                }
                 IDM_TOGGLE => {
                     ctx.state.toggle_next_device();
                 }
@@ -393,6 +384,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 IDM_RESET => {
                     ctx.state.emergency_reset_local();
+                }
+                IDM_CHECK_UPDATE => {
+                    let _ = ctx.cmd_tx.try_send(TrayCommand::CheckUpdate);
+                    ctx.state.wake_ui_even_if_hidden();
                 }
                 IDM_EXIT => {
                     // Spawn on helper thread so tray's own WndProc can promptly handle WM_TRAY_EXIT!
@@ -414,37 +409,76 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
 
-    let (paused, active_label) = TRAY_CTX.with(|slot| {
+    let (paused, active_label, slot_labels) = TRAY_CTX.with(|slot| {
         if let Some(ctx) = slot.borrow().as_ref() {
             let p = ctx.state.paused.load(std::sync::atomic::Ordering::Relaxed);
-            let a = ctx.state.active_target.read();
-            (p, format!("当前控制：[{}] {}", a.slot, a.name))
+            let a = ctx.state.active_target.read().clone();
+            let cfg = ctx.state.config.read().clone();
+            let peers = ctx.state.peers_snapshot();
+
+            let mut slots: Vec<(u8, String)> = Vec::new();
+            let local_mark = if a.device_id == cfg.device_id {
+                "● "
+            } else {
+                ""
+            };
+            slots.push((
+                cfg.slot,
+                format!("{}切换到 [{}] {}（本机）", local_mark, cfg.slot, cfg.device_name),
+            ));
+            for peer in peers {
+                if !slots.iter().any(|(s, _)| *s == peer.slot) {
+                    let mark = if a.device_id == peer.device_id {
+                        "● "
+                    } else {
+                        ""
+                    };
+                    slots.push((peer.slot, format!("{}切换到 [{}] {}", mark, peer.slot, peer.name)));
+                }
+            }
+            // Ensure at least slots 1 and 2 are listed for quick glance
+            for fallback_s in [1u8, 2u8] {
+                if !slots.iter().any(|(s, _)| *s == fallback_s) {
+                    slots.push((fallback_s, format!("切换到设备 [{}]（未连接）", fallback_s)));
+                }
+            }
+            slots.sort_by_key(|(s, _)| *s);
+
+            (p, format!("[{}] {}", a.slot, a.name), slots)
         } else {
-            (false, "PCLink".to_string())
+            (false, "PCLink".to_string(), Vec::new())
         }
     });
 
-    let items: &[(Option<usize>, String)] = &[
-        (Some(IDM_SHOW), format!("打开主界面 ({})", active_label)),
+    let mut items: Vec<(Option<usize>, String)> = vec![
+        (Some(IDM_SHOW), format!("打开主界面 · 当前 {}", active_label)),
         (None, String::new()),
-        (Some(IDM_SLOT1), "切换到设备 [1]".to_string()),
-        (Some(IDM_SLOT2), "切换到设备 [2]".to_string()),
-        (Some(IDM_TOGGLE), "一键来回切换设备".to_string()),
-        (None, String::new()),
-        (
-            Some(IDM_PAUSE),
-            if paused {
-                "恢复键鼠共享".to_string()
-            } else {
-                "临时暂停键鼠共享".to_string()
-            },
-        ),
-        (Some(IDM_RESET), "紧急切回本机控制".to_string()),
-        (None, String::new()),
-        (Some(IDM_EXIT), "退出 PCLink".to_string()),
     ];
+    for (s, label) in slot_labels {
+        let id = match s {
+            1 => IDM_SLOT1,
+            2 => IDM_SLOT2,
+            3 => IDM_SLOT3,
+            _ => IDM_SLOT4,
+        };
+        items.push((Some(id), label));
+    }
+    items.push((Some(IDM_TOGGLE), "一键轮换设备".to_string()));
+    items.push((None, String::new()));
+    items.push((
+        Some(IDM_PAUSE),
+        if paused {
+            "恢复键鼠共享".to_string()
+        } else {
+            "临时暂停键鼠共享".to_string()
+        },
+    ));
+    items.push((Some(IDM_RESET), "紧急切回本机控制".to_string()));
+    items.push((None, String::new()));
+    items.push((Some(IDM_CHECK_UPDATE), "检查更新...".to_string()));
+    items.push((Some(IDM_EXIT), "退出 PCLink".to_string()));
 
-    for (id_opt, label) in items {
+    for (id_opt, label) in &items {
         if let Some(id) = id_opt {
             let w = wide(label);
             let _ = AppendMenuW(hmenu, MF_STRING, *id, PCWSTR(w.as_ptr()));

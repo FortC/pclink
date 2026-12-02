@@ -1,6 +1,6 @@
 [package]
 name = "pclink"
-version = "1.6.2"
+version = "1.7.0"
 edition = "2021"
 authors = ["Caoyuhao <1245507952@qq.com>"]
 license = "MIT"

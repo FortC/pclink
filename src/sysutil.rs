@@ -415,6 +415,20 @@ impl Drop for HighResSleeper {
     }
 }
 
+/// Sets explicit Windows AppUserModelID so taskbar pins & notifications always use our Easy PL icon.
+#[cfg(windows)]
+pub fn set_app_user_model_id() {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let id: Vec<u16> = "Easy.PCLink\0".encode_utf16().collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr()));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_app_user_model_id() {}
+
 /// Returns the primary monitor resolution in physical pixels (fallback 1920x1080).
 #[cfg(windows)]
 pub fn primary_screen_size() -> (i32, i32) {

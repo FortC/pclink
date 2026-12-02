@@ -599,6 +599,11 @@ fn send_bulk_job<W: Write>(
             w.flush()?;
 
             let preview: String = text.chars().take(60).collect();
+            let full_text = if bytes.len() <= 256 * 1024 {
+                Some(text.clone())
+            } else {
+                None
+            };
             state.push_transfer_record(TransferRecord {
                 is_outgoing: true,
                 kind: TransferKind::Text,
@@ -608,6 +613,7 @@ fn send_bulk_job<W: Write>(
                 saved_dir: None,
                 saved_paths: Vec::new(),
                 text_preview: Some(preview),
+                full_text,
                 time_label: time_hms_label(),
             });
             Ok(())
@@ -634,6 +640,7 @@ fn send_bulk_job<W: Write>(
                 saved_dir: None,
                 saved_paths: Vec::new(),
                 text_preview: None,
+                full_text: None,
                 time_label: time_hms_label(),
             });
             state.set_status(format!(
@@ -742,6 +749,7 @@ fn send_bulk_job<W: Write>(
                 saved_dir: None,
                 saved_paths: paths,
                 text_preview: None,
+                full_text: None,
                 time_label: time_hms_label(),
             });
             state.set_status(format!(
@@ -784,6 +792,11 @@ fn receive_bulk_loop<R: Read>(
                 if clip_cfg.enabled && clip_cfg.sync_text {
                     let _ = clipboard::write_clipboard_text(&text);
                     let preview: String = text.chars().take(60).collect();
+                    let full_text = if text.len() <= 256 * 1024 {
+                        Some(text.clone())
+                    } else {
+                        None
+                    };
                     state.push_transfer_record(TransferRecord {
                         is_outgoing: false,
                         kind: TransferKind::Text,
@@ -793,6 +806,7 @@ fn receive_bulk_loop<R: Read>(
                         saved_dir: None,
                         saved_paths: Vec::new(),
                         text_preview: Some(preview),
+                        full_text,
                         time_label: time_hms_label(),
                     });
                 }
@@ -822,6 +836,7 @@ fn receive_bulk_loop<R: Read>(
                             saved_dir: None,
                             saved_paths: Vec::new(),
                             text_preview: None,
+                            full_text: None,
                             time_label: time_hms_label(),
                         });
                         if clip_cfg.notify_osd {
@@ -957,6 +972,7 @@ fn receive_bulk_loop<R: Read>(
                         saved_dir: Some(batch_dir),
                         saved_paths: root_paths,
                         text_preview: None,
+                        full_text: None,
                         time_label: time_hms_label(),
                     });
                     state.set_status(format!(

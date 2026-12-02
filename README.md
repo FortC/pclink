@@ -3,7 +3,7 @@
 > 专为 Windows 局域网双机协作打造的原生 Rust 键鼠互通、共享剪切板与低延迟画面串流工具。
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.6.2-4A88FF.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.7.0-4A88FF.svg)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey.svg)]()
 
 当笔记本放在台式机显示器前（占据了原本外接键盘的位置）时，只需在两台电脑上同时运行 PCLink，即可用**笔记本键盘控制台式机**、用**台式机鼠标操控笔记本**，并在两台电脑间直接 `Ctrl+C / Ctrl+V` 共享文字、截图与文件，或在笔记本上低延迟串流游玩台式机画面。
@@ -30,7 +30,7 @@
 
 ### 方式一：运行安装包（推荐）
 
-从 [GitHub Releases](https://github.com/FortC/pclink/releases) 或个人主页下载中心获取 `PCLink_Setup_v1.6.2.exe`，在台式机与笔记本上分别运行安装。安装向导会自动：
+从 [GitHub Releases](https://github.com/FortC/pclink/releases) 或个人主页下载中心获取 `PCLink_Setup_v1.7.0.exe`，在台式机与笔记本上分别运行安装。安装向导会自动：
 - 平滑关闭旧版运行中的进程并覆盖升级
 - 配置 Windows 防火墙放行规则（`UDP 45678, 45680` / `TCP 45679, 45681, 45682`）
 - 可选配置开机静默自启到系统托盘
